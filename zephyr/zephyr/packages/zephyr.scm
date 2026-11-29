@@ -31,6 +31,7 @@
   #:use-module ((guix licenses) :prefix license:)
   #:use-module (guix utils)
   #:use-module (gnu packages)
+  #:use-module (gnu packages base)
   #:use-module (gnu packages virtualization)
   #:use-module (gnu packages gcc)
   #:use-module (gnu packages gdb)
@@ -515,6 +516,181 @@ as host tools like dtc, openocd, and qemu.")
       (synopsis "Source code for zephyr rtos")
       (description "Zephyr rtos source code.")
       (license license:apsl2))))
+
+(define-public zephyr-sdk-arm-zephyr-eabi
+  (package
+    (name "zephyr-sdk-arm-zephyr-eabi")
+    (version "1.0.0")
+    (home-page "https://zephyrproject.org")
+    (source (origin (method url-fetch)
+              (uri "https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v1.0.0/toolchain_gnu_linux-x86_64_arm-zephyr-eabi.tar.xz")
+              (sha256 (base32
+                       "07q1v6s5dsvflwwz5208ar6xkd3swj3rl32xj5jb81v3n8ppwijb"))))
+    (build-system trivial-build-system)
+    ;; `tar' and `xz' unpack the release archive; `glibc' provides the
+    ;; store dynamic loader the host tools are re-linked against (the
+    ;; release binaries reference `/lib64/ld-linux-x86-64.so.2', which
+    ;; does not exist on Guix systems).
+    (native-inputs (list tar xz))
+(arguments
+ `(#:modules ((guix build utils) (ice-9 ftw) (rnrs bytevectors) (rnrs unicode) (rnrs io ports) (srfi srfi-26))
+   #:builder
+   (begin
+     (use-modules (guix build utils) (ice-9 ftw) (rnrs bytevectors) (rnrs unicode) (rnrs io ports) (srfi srfi-26))
+     (define (bv-u16le bv off)
+       (+ (bytevector-u8-ref bv off)
+          (* 256 (bytevector-u8-ref bv (+ off 1)))))
+     (define (bv-u64le bv off)
+       (let loop ((i 0) (acc 0))
+         (if (= i 8)
+             acc
+             (loop (+ i 1)
+                   (+ acc (* (bytevector-u8-ref bv (+ off i))
+                             (expt 256 i)))))))
+     (define (read-binary file)
+       (let ((port (with-fluids ((%default-port-encoding #f))
+                     (open-file file "rb"))))
+         (dynamic-wind (lambda () #t)
+                       (lambda () (get-bytevector-all port))
+                       (lambda () (close-port port)))))
+     (define (write-binary file bv)
+       (let ((port (with-fluids ((%default-port-encoding #f))
+                     (open-file file "wb"))))
+         (dynamic-wind (lambda () #t)
+                       (lambda () (put-bytevector port bv))
+                       (lambda () (close-port port)))))
+     ;; The release binaries reference a system dynamic loader under
+     ;; /lib (e.g. '/lib64/ld-linux-x86-64.so.2') that does not exist
+     ;; on Guix systems.  Rewriting PT_INTERP in place to a store
+     ;; path is impossible (the 43+ character store path does not fit
+     ;; the bytes available in the segment), so the interpreter is
+     ;; patched to the static, short path '/tmp/.zl/ld.so' instead;
+     ;; the firmware builder symlinks it to the store glibc loader of
+     ;; its build (see zephyr-build-system).
+     (define target-loader (string->utf8 "/tmp/.zl/ld.so"))
+     (define (patch-elf-interp file)
+       (let* ((full (read-binary file))
+              (len (bytevector-length full)))
+         (and (>= len 64)
+              (= (bytevector-u8-ref full 0) 127)
+              (= (bytevector-u8-ref full 1) 69)
+              (= (bytevector-u8-ref full 2) 76)
+              (= (bytevector-u8-ref full 3) 70)
+              (= (bytevector-u8-ref full 4) 2)
+              (let* ((phoff (bv-u64le full 32))
+                     (phent (bv-u16le full 54))
+                     (phnum (bv-u16le full 56))
+                     (interp
+                      (let loop ((i 0) (r #f))
+                        (if (or r (= i phnum))
+                            r
+                            (let ((off (+ phoff (* i phent))))
+                              (if (= (bv-u16le full off) 3)   ; PT_INTERP
+                                  (loop (+ i 1) off)
+                                  (loop (+ i 1) r)))))))
+                (and interp
+                     (let* ((i-off (bv-u64le full (+ interp 8)))
+                            (i-len (bv-u64le full (+ interp 32))))
+                       (and (<= (+ i-off 27) len)
+                            (= (bytevector-u8-ref full i-off) 47)
+                            (= (bytevector-u8-ref full (+ i-off 1)) 108)
+                            (= (bytevector-u8-ref full (+ i-off 2)) 105)
+                            (= (bytevector-u8-ref full (+ i-off 3)) 98)
+                            (let ((tl (bytevector-length target-loader)))
+                              (and (>= i-len (+ tl 1))
+                                   (do ((i 0 (+ i 1))) ((= i (+ tl 1)))
+                                     (bytevector-u8-set! full (+ i-off i)
+                                         (if (< i tl)
+                                                 (bytevector-u8-ref target-loader i)
+                                                 0)))
+                                   (write-binary file full)
+                                   (format #t ";; re-linked ~a -> /tmp/.zl/ld.so~%"
+                                           (basename file))
+                                   #t)))))))))
+     (let* ((out (assoc-ref %outputs "out"))
+            (tarball (assoc-ref %build-inputs "source"))
+            (tree (string-append (getcwd) "/unpack/arm-zephyr-eabi")))
+       (setenv "PATH"
+               (string-append (assoc-ref %build-inputs "tar") "/bin:"
+                              (assoc-ref %build-inputs "xz") "/bin:"
+                              (getenv "PATH")))
+       (mkdir-p (dirname tree))
+       (invoke "tar" "-xJf" tarball "-C" (dirname tree))
+       (let ((count 0) (err #f))
+         (file-system-fold
+          (const #t)
+          (lambda (path st _)
+            (and st
+                 (= 1 (quotient (stat:mode st) #o100000))
+                 (let ((r (catch #t
+                              (lambda () (patch-elf-interp path))
+                              (lambda a (set! err a) #f))))
+                   (if r (set! count (+ count 1)) #f))))
+          (const #f) (const #f) (const #f)
+          (lambda (path st errno _) (format #t "fold-error ~a: ~a~%" path errno) #f)
+          #f tree stat)
+         (format #t "PATCH-DEBUG patched=~a err=~s~%" count err))
+       (copy-recursively tree out)
+       (delete-file-recursively (dirname tree))
+       #t))))
+
+    (synopsis "GNU arm-zephyr-eabi toolchain (GCC 14.3) for Zephyr SDK 1.0.0")
+    (description "The @command{arm-zephyr-eabi} GNU toolchain (GCC 14.3.0,
+Newlib and PicoLibC) distributed as part of the Zephyr SDK 1.0.0 release.
+The host tools are re-linked against the Guix store dynamic loader.")
+    (license license:asl2.0)))
+
+(define-public zephyr-sdk-1.0.0
+  (package
+    (name "zephyr-sdk")
+    (version "1.0.0")
+    (home-page "https://zephyrproject.org")
+    (source (origin (method url-fetch)
+              (uri "https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v1.0.0/zephyr-sdk-1.0.0_linux-x86_64_minimal.tar.xz")
+              (sha256 (base32
+                       "04jm5ifmnbk87aij5f57fg5fhcc4h3f5ryfs3ji3l3j79fss8sbb"))))
+    (inputs (list zephyr-sdk-arm-zephyr-eabi))
+    (native-inputs (list tar xz))
+    (build-system trivial-build-system)
+    (arguments
+     `(#:modules ((guix build utils) (ice-9 ftw) (srfi srfi-26))
+       #:builder
+       (begin
+         (use-modules (guix build utils) (ice-9 ftw) (srfi srfi-26))
+         ;; Assemble the SDK under a 'zephyr-sdk-1.0.0' subdirectory,
+         ;; as `west sdk install' does and as the 0.16.4 package below:
+         ;; search-path specifications are evaluated against every input
+         ;; directory, so the variable must be anchored on a path that
+         ;; only exists in this package's output.
+         (let* ((out (assoc-ref %outputs "out"))
+                (tarball (assoc-ref %build-inputs "source"))
+                (tc (assoc-ref %build-inputs "zephyr-sdk-arm-zephyr-eabi"))
+                (tmp (string-append (getcwd) "/minimal"))
+                (sdk-out (string-append out "/zephyr-sdk-1.0.0"))
+                (tar (string-append (assoc-ref %build-inputs "tar")
+                                    "/bin/tar")))
+           (setenv "PATH"
+                   (string-append (assoc-ref %build-inputs "tar") "/bin:"
+                                  (assoc-ref %build-inputs "xz") "/bin:"
+                                  (getenv "PATH")))
+           (mkdir-p tmp)
+           (invoke tar "-xJf" tarball "-C" tmp)
+           (copy-recursively (string-append tmp "/zephyr-sdk-1.0.0") sdk-out)
+           (delete-file-recursively tmp)
+           (mkdir-p (string-append sdk-out "/gnu"))
+           (copy-recursively tc (string-append sdk-out "/gnu/arm-zephyr-eabi"))
+           #t))))
+    (native-search-paths
+     (list (search-path-specification
+            (variable "ZEPHYR_SDK_INSTALL_DIR")
+            (files '("zephyr-sdk-1.0.0")))))
+    (synopsis "Zephyr SDK 1.0.0 with the arm-zephyr-eabi GNU toolchain")
+    (description "Zephyr SDK 1.0.0 (linux-x86_64 minimal) with the
+@command{arm-zephyr-eabi} GNU toolchain, laid out as installed by
+@command{west sdk install}.  Used to build Zephyr firmware for ARM
+Cortex-M targets.")
+    (license license:apsl2)))
+
 
 (define-public imgtool
   (package
