@@ -36,32 +36,38 @@
 
 (define* (find-zephyr-modules directories)
   "Return the list of directories containing zephyr/module.yml found
-under DIRECTORY, recursively. Return the empty list if DIRECTORY is
-not accessible."
-  (define (module-directory file)
-    (dirname (dirname file)))
-
-  (define (enter? name stat result)
-    ;; Skip version control directories.
-    (not (member (basename name) '(".git" ".svn" "CVS"))))
-
-  (define (leaf name stat result)
-    ;; Add module root directory to results
-    (if (and (string= "module.yml" (basename name))
-	     (string= "zephyr" (basename (dirname name))))
-	(cons (module-directory name) result)
-	result))
-
-  (define (down name stat result) result)
-  (define (up name stat result) result)
-  (define (skip name stat result) result)
-
-  (define (find-modules directory)
-    (file-system-fold enter? leaf down up skip error
-		      '() (canonicalize-path directory)
-		      stat))
-
-  (append-map find-modules directories))
+under the given DIRECTORIES, recursively.  A directory that is itself a
+module root (contains zephyr/module.yml) is reported as-is and is not
+searched further, so that nested example modules (e.g. under a
+module's tests/ or samples/ trees) are not picked up.  Return the empty
+list if a directory is not accessible."
+  (define (module-root? dir)
+    (file-exists? (string-append dir "/zephyr/module.yml")))
+  (define (prune? name)
+    (member name '("." ".." ".git" ".svn" "CVS")))
+  ;; Some Guile builds (e.g. bootstrap Guile) do not provide
+  ;; `directory?', so derive it from `stat'.
+  (define (dir? path)
+    ;; S_IFDIR: the file-type field of the mode (mode >> 12) is 4.
+    (and=> (false-if-exception (stat path))
+           (lambda (st)
+             (= 4 (quotient (stat:mode st) #o10000)))))
+  (define (scan dir)
+    (if (module-root? dir)
+        (list dir)
+        (let ((entries (scandir dir)))
+          (if entries
+              (append-map
+               (lambda (entry)
+                 (let ((path (string-append dir "/" entry)))
+                   (if (and (not (prune? entry))
+                            (dir? path))
+                       (scan path)
+                       '())))
+               entries)
+              '()))))
+  (append-map scan
+               (filter string? (or directories '()))))
 
 (define (zephyr-modules-cmake-argument modules)
   (format #f "-DZEPHYR_MODULES='~{~a~^;~}'" modules))
@@ -80,8 +86,8 @@ not accessible."
 	  '())
     ;; enable verbose output from builds
     "-DCMAKE_VERBOSE_MAKEFILE=ON"
-    ;; Only newlib is supported
-    "-DCONFIG_NEWLIB_LIBC=y"
+    ;; The libc is selected by the toolchain (e.g. picolibc for the
+    ;; Zephyr SDK 1.0.0 which ships no newlib).  Do not force it here.
     ,@(if board
 	  (list (string-append "-DBOARD=" board))
 	  '())
