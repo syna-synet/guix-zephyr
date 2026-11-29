@@ -19,7 +19,9 @@
 (define-module (zephyr build zephyr-build-system)
   #:use-module ((guix build cmake-build-system) #:prefix cmake:)
   #:use-module (guix build utils)
+  #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-26)
+  #:use-module (ice-9 match)
   #:use-module (zephyr build utils)
 
   #:export (%standard-phases
@@ -47,13 +49,71 @@
       (chdir build-location))
     (format #t "build directory: ~s~%" (getcwd))
     (setenv "XDG_CACHE_HOME" (getcwd))
+    ;; The host tools of zephyr-sdk-arm-zephyr-eabi carry a static
+    ;; PT_INTERP of '/tmp/.zl/ld.so' (see that package); point it at
+    ;; the store glibc loader of this build.  XXX: global /tmp side
+    ;; effect; revisit once the toolchain is built from source.
+    (let* ((libc (assoc-ref inputs "libc"))
+           (loader (and libc
+                        (string-append libc
+                                       "/lib/ld-linux-x86-64.so.2"))))
+      (when (and loader (file-exists? loader))
+        (let ((link "/tmp/.zl/ld.so"))
+          (mkdir-p "/tmp/.zl")
+          (when (or (not (file-exists? link))
+                    (not (false-if-exception
+                          (string=? (readlink link) loader))))
+            (false-if-exception (delete-file link))
+            (symlink loader link)))))
+    ;; Zephyr's build scripts import python modules (yaml, jsonschema,
+    ;; elftools, ...).  The bare interpreter found on PATH has no
+    ;; PYTHONPATH, so build one from this build's 'python*' inputs
+    ;; (3.11/3.12 site-packages layouts).
+    (let* ((py-dirs
+            (filter (lambda (i)
+                      (and (pair? i)
+                           (string? (car i))
+                           (string-prefix? "python" (car i))))
+                    inputs))
+           (paths
+            (append-map (lambda (i)
+                          (let ((d (if (pair? (cdr i)) (cadr i) (cdr i))))
+                            (filter file-exists?
+                                    (list (string-append d
+                                                         "/lib/python3.11/site-packages")
+                                          (string-append d
+                                                         "/lib/python3.12/site-packages")))))
+                        py-dirs)))
+      (when paths
+        (setenv "PYTHONPATH" (string-join paths ":"))
+        (format #t "PYTHONPATH: ~s~%" paths)))
+
+    ;; Clear the host C/C++ include and library search paths.  The Guix
+    ;; build environment exports CPATH/C_INCLUDE_PATH/... pointing at the
+    ;; host glibc and other standard inputs; left in place, the ARM
+    ;; cross-compiler resolves a plain `#include <...>` to a host header
+    ;; (e.g. glibc's gnu/stubs.h) and fails.  Zephyr's toolchain setup
+    ;; supplies all the includes the target build needs.
+    (for-each (lambda (var)
+               (setenv var ""))
+              '("CPATH" "C_INCLUDE_PATH" "CPLUS_INCLUDE_PATH"
+                "OBJC_INCLUDE_PATH" "LIBRARY_PATH"))
 
     (let ((args (configure-args #:configure-flags configure-flags
                                 #:board board
                                 #:build-location build-location
                                 #:source-location srcdir
                                 #:build-type build-type
-                                #:inputs inputs)))
+                                ;; Do not scan the Zephyr base itself for
+                                ;; modules: it contains example modules
+                                ;; under tests/ that would pollute
+                                ;; ZEPHYR_MODULES.
+                                #:inputs (filter
+                                           (lambda (i)
+                                             (or (not (pair? i))
+                                                 (not (string=? (car i)
+                                                                "zephyr"))))
+                                           inputs))))
       (format #t "running 'cmake' with arguments ~s~%" args)
       (apply invoke "cmake" args))))
 
