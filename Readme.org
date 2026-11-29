@@ -10,6 +10,13 @@ This repository is now located on Codeberg at
 
 Please open any new issues over there.
 
+* Supported Versions
+
+The channel currently provides Zephyr 3.1, 3.5 and 4.4 bases, with
+two ARM toolchain options: the bootstrapped `arm-zephyr-eabi-sdk`
+(GCC 12, newlib, Zephyr SDK 0.16.4 layout) and the official
+Zephyr SDK 1.0.0 (`zephyr-sdk-1.0.0`, arm-zephyr-eabi GCC 14.3).
+
 * Why?
 
 Guix provides a complete model of the system and provides an
