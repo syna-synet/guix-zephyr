@@ -61,8 +61,15 @@
               'arm-zephyr-eabi-sdk))
 
 (define default-ninja
-  (module-ref (resolve-interface '(gnu packages ninja))
-              'ninja))
+  ;; `ninja' lives in (gnu packages ninja) in upstream Guix, but in some
+  ;; forks (gnu packages build-tools), where (gnu packages ninja) holds a
+  ;; deprecated syntax alias rather than the package.  Pick whichever
+  ;; resolves to an actual package.
+  (let ((v (module-ref (resolve-interface '(gnu packages ninja)) 'ninja)))
+    (if (package? v)
+        v
+        (module-ref (resolve-interface '(gnu packages build-tools))
+                    'ninja))))
 
 (define default-cmake
   (module-ref (resolve-interface '(gnu packages cmake))
